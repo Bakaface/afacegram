@@ -405,6 +405,25 @@ bool LoadTheme(
 	return true;
 }
 
+[[nodiscard]] bool ApplyEmbeddedTheme(
+		const QString &path,
+		const QByteArray &content) {
+	auto theme = Instance();
+	if (!LoadTheme(
+			content,
+			ColorizerForTheme(path),
+			std::nullopt,
+			nullptr,
+			&theme,
+			true)) {
+		return false;
+	}
+	style::main_palette::apply(theme.palette);
+	Background()->saveAdjustableColors();
+	Background()->setThemeData(std::move(theme.background), theme.tiled);
+	return true;
+}
+
 bool InitializeFromCache(
 		const QByteArray &content,
 		const Cached &cache) {
@@ -460,7 +479,14 @@ bool InitializeFromSaved(Saved &&saved) {
 
 	const auto editing = ReadEditingPalette();
 	GlobalBackground.createIfNull();
-	if (!editing && InitializeFromCache(saved.object.content, saved.cache)) {
+	const auto &path = saved.object.pathAbsolute;
+	if (!editing
+		&& !saved.object.cloud.id
+		&& !path.isEmpty()
+		&& IsEmbeddedTheme(path)) {
+		return ApplyEmbeddedTheme(path, saved.object.content);
+	} else if (!editing
+		&& InitializeFromCache(saved.object.content, saved.cache)) {
 		return true;
 	}
 
@@ -478,7 +504,7 @@ bool InitializeFromSaved(Saved &&saved) {
 		}
 	}
 
-	const auto colorizer = ColorizerForTheme(saved.object.pathAbsolute);
+	const auto colorizer = ColorizerForTheme(path);
 	if (!LoadTheme(
 			saved.object.content,
 			colorizer,
@@ -550,7 +576,7 @@ void ChatBackground::initialRead() {
 		return;
 	}
 	if (_themeObject.pathAbsolute.isEmpty() && !nightMode()) {
-		applyDefaultThemeAccentColorizer();
+		applyAccentColor();
 	}
 	if (!Local::readBackground()) {
 		set(Data::ThemeWallPaper());
@@ -564,6 +590,9 @@ void ChatBackground::initialRead() {
 }
 
 void ChatBackground::start() {
+	if (_lifetime) {
+		return;
+	}
 	saveAdjustableColors();
 
 	_updates.events(
@@ -620,27 +649,21 @@ void ChatBackground::start() {
 		Core::App().settings().setSystemDarkMode(dark);
 	}, _lifetime);
 
-	rpl::single(
-		QGuiApplication::palette()
-	) | rpl::then(
-		base::qt_signal_producer(
-			qApp,
-			&QGuiApplication::paletteChanged
-		)
+	_systemAccent = SystemAccentColor();
+	base::qt_signal_producer(
+		qApp,
+		&QGuiApplication::paletteChanged
 	) | rpl::on_next([=] {
-		const auto &settings = Core::App().settings();
-		if (!settings.systemAccentColorEnabled()
-			|| _themeObject.cloud.id
-			|| editingTheme()) {
-			return;
+		if (!AreTestingTheme() && systemAccentChanged()) {
+			applyAccentColor();
 		}
-		const auto path = _themeObject.pathAbsolute;
-		if (!IsEmbeddedTheme(path)) {
-			return;
-		}
-		ApplyDefaultWithPath(path);
-		KeepApplied();
 	}, _lifetime);
+}
+
+bool ChatBackground::systemAccentChanged() {
+	const auto accent = SystemAccentColor();
+	return std::exchange(_systemAccent, accent) != accent
+		&& Core::App().settings().systemAccentColorEnabled();
 }
 
 void ChatBackground::refreshThemeWatcher() {
@@ -840,18 +863,10 @@ void ChatBackground::setPrepared(
 	if (!prepared.isNull() && !_paper.isPattern() && _paper.isBlurred()) {
 		prepared = Ui::PrepareBlurredBackground(std::move(prepared));
 	}
-	if (adjustPaletteRequired()) {
-		if ((prepared.isNull() || _paper.isPattern())
-			&& !_paper.backgroundColors().empty()) {
-			adjustPaletteUsingColors(_paper.backgroundColors());
-		} else if (!prepared.isNull()) {
-			adjustPaletteUsingBackground(prepared);
-		}
-	}
-
 	_original = std::move(original);
 	_prepared = std::move(prepared);
 	_gradient = std::move(gradient);
+	adjustPalette();
 	_imageMonoColor = _gradient.isNull()
 		? Ui::CalculateImageMonoColor(_prepared)
 		: std::nullopt;
@@ -905,13 +920,16 @@ void ChatBackground::clearEditingTheme(ClearEditing clear) {
 	refreshThemeWatcher();
 }
 
-void ChatBackground::adjustPaletteUsingBackground(const QImage &image) {
-	adjustPaletteUsingColor(Ui::CountAverageColor(image));
-}
-
-void ChatBackground::adjustPaletteUsingColors(
-		const std::vector<QColor> &colors) {
-	adjustPaletteUsingColor(Ui::CountAverageColor(colors));
+void ChatBackground::adjustPalette() {
+	if (!adjustPaletteRequired()) {
+		return;
+	}
+	const auto colors = _paper.backgroundColors();
+	if ((_prepared.isNull() || _paper.isPattern()) && !colors.empty()) {
+		adjustPaletteUsingColor(Ui::CountAverageColor(colors));
+	} else if (!_prepared.isNull()) {
+		adjustPaletteUsingColor(Ui::CountAverageColor(_prepared));
+	}
 }
 
 void ChatBackground::adjustPaletteUsingColor(QColor color) {
@@ -1145,6 +1163,34 @@ void ChatBackground::setTestingDefaultTheme() {
 	_updates.fire({ BackgroundUpdate::Type::TestingTheme, tile() });
 }
 
+void ChatBackground::applyAccentColor() {
+	if (refreshAccentColor()) {
+		_updates.fire({ BackgroundUpdate::Type::ApplyingTheme, tile() });
+	}
+}
+
+bool ChatBackground::refreshAccentColor() {
+	if (AreTestingTheme() || !CurrentEmbeddedType()) {
+		return false;
+	}
+	const auto &path = _themeObject.pathAbsolute;
+	if (path.isEmpty()) {
+		applyDefaultThemeAccentColorizer();
+	} else if (!ApplyEmbeddedTheme(path, readThemeContent(path))) {
+		return false;
+	}
+	if (!started()) {
+		return false;
+	} else if (Data::IsThemeWallPaper(_paper)) {
+		setPrepared(_themeImage, _themeImage, QImage());
+		_updates.fire({ BackgroundUpdate::Type::New, tile() });
+	} else {
+		adjustPalette();
+		appliedEditedPalette();
+	}
+	return true;
+}
+
 void ChatBackground::applyDefaultThemeAccentColorizer() {
 	const auto colorizer = ColorizerForTheme(QString());
 	style::main_palette::reset(colorizer);
@@ -1182,6 +1228,9 @@ void ChatBackground::keepApplied(const Object &object, bool write) {
 		if (write) {
 			writeNewBackgroundSettings();
 		}
+	}
+	if (systemAccentChanged()) {
+		refreshAccentColor();
 	}
 	_updates.fire({ BackgroundUpdate::Type::ApplyingTheme, tile() });
 }
@@ -1225,6 +1274,9 @@ void ChatBackground::revert() {
 		set(_paper, std::move(_original));
 	}
 	_updates.fire({ BackgroundUpdate::Type::RevertingTheme, tile() });
+	if (systemAccentChanged()) {
+		applyAccentColor();
+	}
 }
 
 void ChatBackground::appliedEditedPalette() {

@@ -190,6 +190,7 @@ public:
 	void setTestingTheme(Instance &&theme);
 	void saveAdjustableColors();
 	void setTestingDefaultTheme();
+	void applyAccentColor();
 	void revert();
 
 	void appliedEditedPalette();
@@ -233,9 +234,10 @@ private:
 	void setPaper(const Data::WallPaper &paper);
 
 	[[nodiscard]] bool adjustPaletteRequired();
+	[[nodiscard]] bool systemAccentChanged();
+	bool refreshAccentColor();
 	void applyDefaultThemeAccentColorizer();
-	void adjustPaletteUsingBackground(const QImage &image);
-	void adjustPaletteUsingColors(const std::vector<QColor> &colors);
+	void adjustPalette();
 	void adjustPaletteUsingColor(QColor color);
 	void restoreAdjustableColors();
 
@@ -282,6 +284,7 @@ private:
 	std::optional<bool> _localStoredTileNightValue;
 
 	std::optional<QColor> _imageMonoColor;
+	std::optional<QColor> _systemAccent;
 
 	Object _themeObject;
 	QImage _themeImage;
